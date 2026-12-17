@@ -137,6 +137,8 @@ PYBIND11_MODULE(_seqengine, m) {
         .def_readwrite("random_ply_jacks",        &MCTSConfig::random_ply_jacks)
         .def_readwrite("learned_policy",          &MCTSConfig::learned_policy)
         .def_readwrite("learned_value",           &MCTSConfig::learned_value)
+        .def_readwrite("hand_support",            &MCTSConfig::hand_support)
+        .def_readwrite("prior_temp",              &MCTSConfig::prior_temp)
         .def_readwrite("n_threads",               &MCTSConfig::n_threads)
         .def_readwrite("seed",                    &MCTSConfig::seed)
         .def("__repr__", [](const MCTSConfig& c) {

@@ -123,6 +123,14 @@ struct MCTSConfig {
     // because the sharper prior drives the tree deeper.
     bool   learned_policy    = true;
     bool   learned_value     = true;
+    // hand_support: with learned_policy, score placements by how well the
+    // rest of the mover's hand supports each window (false = the
+    // support-0 entries only — cheaper, for A/B tests).
+    bool   hand_support      = true;
+
+    // --- PUCT prior temperature ---
+    // The prior is softmax(move score / prior_temp). > 1 flattens it.
+    double prior_temp        = 1.0;
 
     // --- First-play urgency ---
     // Selection runs PUCT over ALL legal moves at a node: visited

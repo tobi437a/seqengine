@@ -69,7 +69,8 @@ using namespace seq;
 struct Side {
     std::optional<int>    iters, reuse, cutoff, learned_policy, learned_value,
                           dead_windows, random_ply_jacks;
-    std::optional<double> ms, ucb_c, eps, fpu, cscale, cbonus, j2, j1, seq_bonus;
+    std::optional<int>    hand_support;
+    std::optional<double> ms, ucb_c, eps, fpu, cscale, cbonus, j2, j1, seq_bonus, prior_temp;
 };
 
 struct Args {
@@ -103,6 +104,8 @@ struct Args {
         "  --base-learned-value 0|1           learned static value\n"
         "  --base-dead-windows 0|1            score dead windows as zero\n"
         "  --base-random-ply-jacks 0|1        let random rollout plies spend jacks\n"
+        "  --base-hand-support 0|1            hand support in the learned move scores\n"
+        "  --base-prior-temp X                PUCT prior temperature (softmax of score / X)\n"
         "  --elo0 X --elo1 Y                  SPRT bounds in Elo (default 0 / 5)\n"
         "  --alpha X --beta X                 type-I / type-II error rates (default 0.05 / 0.05)\n"
         "  --max-pairs N                      hard cap on game pairs (default 20000)\n"
@@ -158,6 +161,8 @@ static Args parse_args(int argc, char** argv) {
             else if (k == "learned-value")    side->learned_value    = std::atoi(v);
             else if (k == "dead-windows")     side->dead_windows     = std::atoi(v);
             else if (k == "random-ply-jacks") side->random_ply_jacks = std::atoi(v);
+            else if (k == "hand-support")     side->hand_support     = std::atoi(v);
+            else if (k == "prior-temp")       side->prior_temp       = std::atof(v);
             else { std::fprintf(stderr, "unknown flag: %s\n", f.c_str()); usage_and_exit(2); }
             continue;
         }
@@ -217,6 +222,8 @@ static Cfg make_config(const Side& s, const char* who) {
     SEQ_SET(learned_value,    learned_value)
     SEQ_SET(dead_windows,     dead_windows)
     SEQ_SET(random_ply_jacks, random_ply_jacks)
+    SEQ_SET(hand_support,     hand_support)
+    SEQ_SET(prior_temp,       prior_temp)
 #undef SEQ_SET
     return c;
 }
@@ -236,6 +243,9 @@ static void describe(const char* who, const Cfg& c) {
     if constexpr (requires { c.dead_windows; c.random_ply_jacks; }) {
         std::printf(" dead_windows=%d random_ply_jacks=%d",
                     int(c.dead_windows), int(c.random_ply_jacks));
+    }
+    if constexpr (requires { c.hand_support; c.prior_temp; }) {
+        std::printf(" hand_support=%d prior_temp=%.2f", int(c.hand_support), c.prior_temp);
     }
     std::printf("\n");
 }

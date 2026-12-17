@@ -156,5 +156,12 @@ of 6 and 20, ε = 0.15, c = 1.2 and 3.0, sampling rollout moves from the
 softmax, root-parallel trees, discounted step rewards as the rollout
 value, and forcing sequence-completing moves in rollouts.
 
+At equal CPU time (30 ms per move, ~3500 iterations, 1000 pairs each),
+against the defaults: turning off both learned tables −13 Elo (CI −23..−3),
+either one alone −1 / −2; no rollout at all (`rollout_cutoff = -1`, 2.1×
+the iterations) −26 (−36..−15); cutoffs 4 / 6 / 8 −5 / −7 / +4 (8 re-run
+with another seed: −3); no hand support −3; prior temperature 1.3 / 1.6 /
+2.0 −2 / −3 / −3. The defaults stand.
+
 A single 800-pair result is ±12 Elo; re-run with another seed before
 believing anything under +20.

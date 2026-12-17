@@ -257,6 +257,7 @@ struct Params {
     uint64_t eps_threshold;     // rollout ε as a 53-bit integer threshold
     int      max_plies;
     bool     use_vl;
+    double   prior_scale;       // fixed-point score → prior logit
 
     Params(const MCTSConfig& c, bool multi_threaded)
         : cfg(c),
@@ -266,7 +267,8 @@ struct Params {
           max_plies(c.rollout_cutoff > 0 ? std::min(c.rollout_cutoff, c.max_rollout_steps)
                   : c.rollout_cutoff < 0 ? 0          // static score at the leaf
                                          : c.max_rollout_steps),
-          use_vl(multi_threaded) {}
+          use_vl(multi_threaded),
+          prior_scale(1.0 / (FP * std::max(1e-6, c.prior_temp))) {}
 };
 
 // ---------------------------------------------------------------------------
@@ -485,7 +487,7 @@ void gen_moves(const SState& s, const Params& P, SMoveList& out, bool with_score
 
     // Hand support (learned scores only): the empty cells each slot's
     // regular card could fill.
-    const bool hand_aware = with_scores && P.cfg.learned_policy;
+    const bool hand_aware = with_scores && P.cfg.learned_policy && P.cfg.hand_support;
     BB100 slot_cells[HAND_SIZE];
     if (hand_aware) {
         for (int i = 0; i < HAND_SIZE; ++i) {
@@ -798,7 +800,7 @@ void prepare_node_moves(const SState& s, const Params& P, NodeMoves& M) {
     int32_t max_s = L.score[0];
     for (int i = 1; i < L.n; ++i) max_s = std::max(max_s, L.score[i]);
     for (int i = 0; i < L.n; ++i) {
-        M.prior[i] = std::exp(double(L.score[i] - max_s) * (1.0 / FP));
+        M.prior[i] = std::exp(double(L.score[i] - max_s) * P.prior_scale);
         M.sum_exp += M.prior[i];
     }
 }
