@@ -110,8 +110,9 @@ struct Args {
         "  --seed S                           master RNG seed (default 0xC0FFEEBEEF)\n"
         "  --report-every N                   print a status row every N pairs (default 16)\n"
         "  --identical N                      instead of a match: play N games where base and dev\n"
-        "                                     get the same seeds, and count positions where their\n"
-        "                                     moves differ (0 = behaviour-preserving change)\n"
+        "                                     get the same seeds; count positions where their\n"
+        "                                     moves differ (0 = behaviour-preserving change) and\n"
+        "                                     compare their speed, interleaved move by move\n"
         "  -h, --help                         this message\n"
     );
     std::exit(code);
@@ -334,29 +335,42 @@ static GameResult play_one_game(const BaseEngine::Config& base_cfg,
     return res;
 }
 
-// Same seeds on both sides; at every position both engines search, the
-// game continues with dev's move. Returns the number of positions where
-// base chose differently. Only meaningful for iteration budgets.
-static int identical_game(const BaseEngine::Config& base_cfg,
-                          const DevEngine::Config& dev_cfg,
-                          uint64_t state_seed, uint64_t mcts_seed, int* positions)
+// Same seeds on both sides; at every position both engines search (in
+// alternating order, so neither always runs on warm caches), and the game
+// continues with dev's move. Counts positions where base chose
+// differently, and times every search in the searching thread's CPU time.
+struct IdenticalResult {
+    int       positions = 0, diff = 0;
+    double    ms[2]    = {0, 0};        // [base, dev]
+    long long iters[2] = {0, 0};
+};
+
+static IdenticalResult identical_game(const BaseEngine::Config& base_cfg,
+                                      const DevEngine::Config& dev_cfg,
+                                      uint64_t state_seed, uint64_t mcts_seed)
 {
     BaseEngine::Config bc = base_cfg; bc.seed = mcts_seed;
     DevEngine::Config  dc = dev_cfg;  dc.seed = mcts_seed;
     BaseEngine base_eng(bc);
     DevEngine  dev_eng(dc);
+    IdenticalResult res;
     GameState s; s.reset(state_seed);
-    int diff = 0;
     for (int ply = 0; !s.done && ply < 1200; ++ply) {
-        const Move mb = base_eng.suggest(s);
-        const Move md = dev_eng.suggest(s);
-        ++*positions;
-        if (!(mb == md)) ++diff;
-        base_eng.advance(s, md);
-        dev_eng.advance(s, md);
-        if (!s.make_move(md)) break;
+        Move m[2] = {};
+        for (int k = 0; k < 2; ++k) {
+            const int side = (ply + k) & 1;             // 0 base, 1 dev
+            const double t = thread_cpu_ms();
+            if (side == 0) { m[0] = base_eng.suggest(s); res.iters[0] += base_eng.last_iterations(); }
+            else           { m[1] = dev_eng.suggest(s);  res.iters[1] += dev_eng.last_iterations(); }
+            res.ms[side] += thread_cpu_ms() - t;
+        }
+        ++res.positions;
+        if (!(m[0] == m[1])) ++res.diff;
+        base_eng.advance(s, m[1]);
+        dev_eng.advance(s, m[1]);
+        if (!s.make_move(m[1])) break;
     }
-    return diff;
+    return res;
 }
 
 // --- SPRT math -------------------------------------------------------------
@@ -494,14 +508,32 @@ int main(int argc, char** argv) {
 
     if (a.identical > 0) {
         Xoshiro256pp rng(a.seed);
-        int diff = 0, positions = 0;
-        for (int g = 0; g < a.identical; ++g) {
-            const uint64_t deal = rng(), mseed = rng();
-            diff += identical_game(base_cfg, dev_cfg, deal, mseed, &positions);
+        std::vector<std::pair<uint64_t, uint64_t>> gseeds(size_t(a.identical));
+        for (auto& g : gseeds) { g.first = rng(); g.second = rng(); }
+        IdenticalResult total;
+        std::mutex mu;
+        std::atomic<int> next{0};
+        std::vector<std::thread> pool;
+        for (int t = 0; t < std::max(1, std::min(a.workers, a.identical)); ++t) {
+            pool.emplace_back([&] {
+                for (int g; (g = next.fetch_add(1)) < a.identical; ) {
+                    const IdenticalResult r = identical_game(
+                        base_cfg, dev_cfg, gseeds[size_t(g)].first, gseeds[size_t(g)].second);
+                    std::lock_guard<std::mutex> lock(mu);
+                    total.positions += r.positions;
+                    total.diff      += r.diff;
+                    for (int k = 0; k < 2; ++k) { total.ms[k] += r.ms[k]; total.iters[k] += r.iters[k]; }
+                }
+            });
         }
+        for (auto& th : pool) th.join();
+        const double rate[2] = {total.iters[0] / std::max(1e-9, total.ms[0]),
+                                total.iters[1] / std::max(1e-9, total.ms[1])};
         std::printf("Identical-move check: %d of %d positions differ over %d games\n",
-                    diff, positions, a.identical);
-        return diff == 0 ? 0 : 1;
+                    total.diff, total.positions, a.identical);
+        std::printf("Speed (iterations per CPU ms): base %.1f, dev %.1f, dev/base %.3f\n",
+                    rate[0], rate[1], rate[1] / std::max(1e-9, rate[0]));
+        return total.diff == 0 ? 0 : 1;
     }
 
     // Pre-derive every pair's seeds up-front so the result is reproducible

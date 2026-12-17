@@ -24,8 +24,6 @@ extern "C" __declspec(dllimport) int   __stdcall QueryThreadCycleTime(void*, uns
 
 namespace seq {
 
-namespace {
-
 // CPU time the calling thread has used, in milliseconds. Windows'
 // GetThreadTimes only moves in 15.6 ms ticks, too coarse for short
 // searches, so there we read the thread's cycle counter (TSC ticks while
@@ -50,6 +48,8 @@ double thread_cpu_ms() {
     return double(ts.tv_sec) * 1e3 + double(ts.tv_nsec) * 1e-6;
 #endif
 }
+
+namespace {
 
 // ---------------------------------------------------------------------------
 // Window-state tables
@@ -310,14 +310,11 @@ inline int32_t window_sum(const SState& s, const int32_t* table, int cell) {
 
 // Placement score with hand support: each window through the cell reads
 // the table for how many of its other empty cells `support` covers.
-// `cache` (optional, 192 entries preset to -1) memoizes the per-window
-// support counts when many cells are scored against the same support —
-// a two-eyed jack's ~90 targets share most of their windows.
+// (Two-eyed jacks are scored per window instead, in gen_moves.)
 inline int32_t window_sum_supported(const SState& s,
                                     const int32_t (*table)[N_WSTATES],
                                     const uint8_t* sensitive,
-                                    int cell, const BB100& support,
-                                    int8_t* cache) {
+                                    int cell, const BB100& support) {
     const int self = support.test(cell);    // the target itself doesn't count
     const uint8_t* ws = GEO.cw[cell];
     int32_t sum = 0;
@@ -326,13 +323,7 @@ inline int32_t window_sum_supported(const SState& s,
         const int st = s.w[w];
         int h = 0;
         if (sensitive[st]) {
-            int c;
-            if (cache == nullptr) {
-                c = (WINDOW_MASKS[w] & support).popcount();
-            } else if ((c = cache[w]) < 0) {
-                c = (WINDOW_MASKS[w] & support).popcount();
-                cache[w] = int8_t(c);
-            }
+            const int c = (WINDOW_MASKS[w] & support).popcount();
             h = std::min(c - self, N_HAND_LEVELS - 1);
         }
         sum += table[h][st];
@@ -340,10 +331,12 @@ inline int32_t window_sum_supported(const SState& s,
     return sum;
 }
 
-// Uniform integer in [0, n) — multiply-shift, no division.
-inline int rand_below(Xoshiro256pp& rng, int n) {
-    return int(((rng() >> 32) * uint64_t(n)) >> 32);
+// Uniform integer in [0, n) from one 64-bit draw — multiply-shift, no
+// division.
+inline int below(uint64_t r, int n) {
+    return int(((r >> 32) * uint64_t(n)) >> 32);
 }
+inline int rand_below(Xoshiro256pp& rng, int n) { return below(rng(), n); }
 
 // Draw a uniformly random card from the deck. The search never looks at
 // deck order — it is hidden information — so instead of shuffling the
@@ -466,6 +459,7 @@ constexpr int MAX_SMOVES = 128;
 
 struct SMoveList {
     int      n = 0;
+    int      n_skipped = 0;         // jack moves left out (skip_jacks)
     Move     move[MAX_SMOVES];
     uint16_t key[MAX_SMOVES];
     int32_t  score[MAX_SMOVES];
@@ -475,7 +469,11 @@ struct SMoveList {
 // Mirrors GameState::legal_moves_for, including the dead-card allowance.
 // With `with_scores`, also fills each move's shaping score minus the
 // hand value of the jack it spends (dead-card declarations score 0).
-void gen_moves(const SState& s, const Params& P, SMoveList& out, bool with_scores) {
+// With `skip_jacks`, jack moves are only counted (out.n_skipped), not
+// listed; everything else comes out exactly as in the full list, in the
+// same order.
+void gen_moves(const SState& s, const Params& P, SMoveList& out, bool with_scores,
+               bool skip_jacks = false) {
     SEQ_PROFILE_SCOPE("MCTS::gen_moves");
     const GameState& g = s.g;
     const int p   = g.current_player;
@@ -504,8 +502,7 @@ void gen_moves(const SState& s, const Params& P, SMoveList& out, bool with_score
     // is every other slot's cells.
     BB100  support;
     int    support_slot = -1;
-    int8_t support_cache[N_WINDOWS];
-    auto place_score = [&](int slot, int cell, bool many_cells) -> int32_t {
+    auto place_score = [&](int slot, int cell) -> int32_t {
         if (!hand_aware) return window_sum(s, place_tb[0], cell);
         if (slot != support_slot) {
             support = BB100{};
@@ -513,14 +510,12 @@ void gen_moves(const SState& s, const Params& P, SMoveList& out, bool with_score
                 if (i != slot) support |= slot_cells[i];
             }
             support_slot = slot;
-            if (many_cells) std::memset(support_cache, -1, sizeof(support_cache));
         }
         if (support.empty()) return window_sum(s, place_tb[0], cell);
-        return window_sum_supported(s, place_tb, sensitive, cell, support,
-                                    many_cells ? support_cache : nullptr);
+        return window_sum_supported(s, place_tb, sensitive, cell, support);
     };
 
-    int n = 0;
+    int n = 0, skipped = 0;
     uint64_t seen = 0;              // card types already handled
     int dead_slot[HAND_SIZE];
     int n_dead = 0;
@@ -533,15 +528,61 @@ void gen_moves(const SState& s, const Params& P, SMoveList& out, bool with_score
         seen |= bit;
 
         const int before = n;
-        if (card == TWO_EYED_JACK) {
+        bool has_target = false;
+        if (skip_jacks && (card == TWO_EYED_JACK || card == ONE_EYED_JACK)) {
+            const int t = card == TWO_EYED_JACK ? (~occupied & ~JOKER_MASK).popcount()
+                                                : g.chips[opp].popcount();
+            skipped   += t;
+            has_target = t > 0;
+        } else if (card == TWO_EYED_JACK) {
             BB100 targets = ~occupied;
             targets &= ~JOKER_MASK;
-            while (targets.any()) {
-                const int cell = targets.pop_lsb();
-                out.move[n] = Move{int8_t(slot), int8_t(cell)};
-                out.key[n]  = uint16_t(KEY_J2 + cell);
-                if (with_scores) out.score[n] = place_score(slot, cell, true) + P.tb.move_j2[stage];
-                ++n;
+            if (with_scores) {
+                // ~90 targets share most of their windows, so each
+                // window's term is worked out once: term[self][w] is its
+                // placement score when the target is (1) or isn't (0) one
+                // of the support cells — the same values place_score
+                // would give, without its per-window branches.
+                BB100 sup;
+                if (hand_aware) {
+                    for (int i = 0; i < HAND_SIZE; ++i) {
+                        if (i != slot) sup |= slot_cells[i];
+                    }
+                }
+                int32_t term[2][N_WINDOWS];
+                if (sup.empty()) {
+                    for (int w = 0; w < N_WINDOWS; ++w) term[0][w] = place_tb[0][s.w[w]];
+                } else {
+                    for (int w = 0; w < N_WINDOWS; ++w) {
+                        const int st = s.w[w];
+                        if (!sensitive[st]) {
+                            term[0][w] = term[1][w] = place_tb[0][st];
+                        } else {
+                            const int c = (WINDOW_MASKS[w] & sup).popcount();
+                            term[0][w] = place_tb[std::min(c, N_HAND_LEVELS - 1)][st];
+                            term[1][w] = place_tb[std::min(std::max(c - 1, 0), N_HAND_LEVELS - 1)][st];
+                        }
+                    }
+                }
+                const int32_t spend = P.tb.move_j2[stage];
+                while (targets.any()) {
+                    const int cell = targets.pop_lsb();
+                    const int32_t* t = term[sup.test(cell)];
+                    const uint8_t* ws = GEO.cw[cell];
+                    int32_t sum = 0;
+                    for (int i = 0, k = GEO.cwn[cell]; i < k; ++i) sum += t[ws[i]];
+                    out.move[n]  = Move{int8_t(slot), int8_t(cell)};
+                    out.key[n]   = uint16_t(KEY_J2 + cell);
+                    out.score[n] = sum + spend;
+                    ++n;
+                }
+            } else {
+                while (targets.any()) {
+                    const int cell = targets.pop_lsb();
+                    out.move[n] = Move{int8_t(slot), int8_t(cell)};
+                    out.key[n]  = uint16_t(KEY_J2 + cell);
+                    ++n;
+                }
             }
         } else if (card == ONE_EYED_JACK) {
             BB100 targets = g.chips[opp];
@@ -558,14 +599,14 @@ void gen_moves(const SState& s, const Params& P, SMoveList& out, bool with_score
                 if (cell < 0 || occupied.test(cell)) continue;
                 out.move[n] = Move{int8_t(slot), int8_t(cell)};
                 out.key[n]  = uint16_t(cell);
-                if (with_scores) out.score[n] = place_score(slot, cell, false);
+                if (with_scores) out.score[n] = place_score(slot, cell);
                 ++n;
             }
         }
-        if (n == before) dead_slot[n_dead++] = slot;
+        if (n == before && !has_target) dead_slot[n_dead++] = slot;
     }
 
-    if (n_dead > 0 && (!g.dead_card_used[p] || n == 0)) {
+    if (n_dead > 0 && (!g.dead_card_used[p] || n + skipped == 0)) {
         for (int i = 0; i < n_dead; ++i) {
             const int slot = dead_slot[i];
             out.move[n]  = Move{int8_t(slot), Move::DEAD};
@@ -575,6 +616,7 @@ void gen_moves(const SState& s, const Params& P, SMoveList& out, bool with_score
         }
     }
     out.n = n;
+    out.n_skipped = skipped;
 }
 
 // ---------------------------------------------------------------------------
@@ -635,20 +677,25 @@ double rollout(SState& s, Xoshiro256pp& rng, const Params& P) {
         // Decide random-vs-greedy before generating, so a random ply
         // skips scoring altogether.
         const bool random_ply = (rng() >> 11) < P.eps_threshold;
-        gen_moves(s, P, L, !random_ply);
-        if (L.n == 0) break;
-        if (L.n > 1) {
+        // A random ply doesn't throw a jack away: it chooses among the
+        // non-jack moves when there are any. So it lists only those, and
+        // just counts the jack moves (a two-eyed jack alone has ~90).
+        const bool plain_only = random_ply && !cfg.random_ply_jacks;
+        gen_moves(s, P, L, !random_ply, plain_only);
+        const int full_n = L.n + L.n_skipped;
+        if (full_n == 0) break;
+        if (full_n > 1) {
             if (random_ply) {
-                pick = rand_below(rng, L.n);
-                if (!cfg.random_ply_jacks) {
-                    // Don't let a random ply throw a jack away: choose
-                    // among the non-jack moves when there are any.
-                    int plain[MAX_SMOVES];
-                    int n_plain = 0;
-                    for (int i = 0; i < L.n; ++i) {
-                        if (L.key[i] < KEY_J2 || L.key[i] >= KEY_DEAD) plain[n_plain++] = i;
-                    }
-                    if (n_plain > 0) pick = plain[rand_below(rng, n_plain)];
+                // One draw picks from the full list; a plain-only ply
+                // that has plain moves ignores it and draws again among
+                // them. (Kept exactly so: the moves a seed produces stay
+                // the same as when the full list was generated.)
+                const uint64_t r = rng();
+                if (plain_only && L.n > 0) {
+                    pick = rand_below(rng, L.n);
+                } else {
+                    if (plain_only) gen_moves(s, P, L, false);   // jack moves only
+                    pick = below(r, L.n);
                 }
             } else {
                 int32_t best = L.score[0];
@@ -656,6 +703,8 @@ double rollout(SState& s, Xoshiro256pp& rng, const Params& P) {
                     if (L.score[i] > best) { best = L.score[i]; pick = i; }
                 }
             }
+        } else if (L.n == 0) {
+            gen_moves(s, P, L, false);      // the one move is a skipped jack move
         }
         apply_move(s, P, L.move[pick], rng);
     }
@@ -722,10 +771,44 @@ namespace {
 // rolls out from there.
 constexpr int MAX_PATH = 256;
 
+// What selection needs to know about the moves at a node: the legal
+// moves with their scores, a bitmap and index of their keys for matching
+// children, and the softmax prior. At the root this never changes during
+// a search — determinizing only re-deals the opponent's hand — so the
+// search builds it once and every iteration shares it.
+struct NodeMoves {
+    SMoveList L;
+    uint64_t  legal_bits[N_KEYS / 64];
+    uint8_t   idx_of_key[N_KEYS];
+    double    prior[MAX_SMOVES];        // unnormalized: exp(score - max)
+    double    sum_exp;
+};
+
+void prepare_node_moves(const SState& s, const Params& P, NodeMoves& M) {
+    gen_moves(s, P, M.L, true);
+    const SMoveList& L = M.L;
+    std::memset(M.legal_bits, 0, sizeof(M.legal_bits));
+    for (int i = 0; i < L.n; ++i) {
+        const uint16_t k = L.key[i];
+        M.legal_bits[k >> 6] |= uint64_t(1) << (k & 63);
+        M.idx_of_key[k] = uint8_t(i);
+    }
+    M.sum_exp = 0.0;
+    if (L.n == 0) return;
+    int32_t max_s = L.score[0];
+    for (int i = 1; i < L.n; ++i) max_s = std::max(max_s, L.score[i]);
+    for (int i = 0; i < L.n; ++i) {
+        M.prior[i] = std::exp(double(L.score[i] - max_s) * (1.0 / FP));
+        M.sum_exp += M.prior[i];
+    }
+}
+
 // One ISMCTS iteration: determinize, descend with PUCT (materializing at
 // most one new node), roll out, back up. Returns the depth reached.
+// `root_moves` is the root's NodeMoves, built once per search.
 int iteration(Node* nodes, int32_t capacity, std::atomic<int32_t>& used,
-              SState s, Xoshiro256pp& rng, const Params& P)
+              SState s, Xoshiro256pp& rng, const Params& P,
+              const NodeMoves& root_moves)
 {
     SEQ_PROFILE_SCOPE("MCTS::ismcts_iteration");
     const MCTSConfig& cfg = P.cfg;
@@ -737,28 +820,30 @@ int iteration(Node* nodes, int32_t capacity, std::atomic<int32_t>& used,
     path[path_len++] = 0;
     int32_t node_idx = 0;
 
-    SMoveList L;
+    NodeMoves here;
     while (!s.g.done && path_len < MAX_PATH) {
-        gen_moves(s, P, L, true);
+        const NodeMoves* M = &root_moves;
+        if (node_idx != 0) {
+            prepare_node_moves(s, P, here);
+            M = &here;
+        }
+        const SMoveList& L = M->L;
         if (L.n == 0) break;
+        const uint64_t* legal_bits = M->legal_bits;
+        const uint8_t*  idx_of_key = M->idx_of_key;
+        const double*   prior      = M->prior;
+        const double    sum_exp    = M->sum_exp;
 
         SEQ_PROFILE_SCOPE("MCTS::select_puct");
         const int player = s.g.current_player;
         Node& node = nodes[node_idx];
 
-        // Match existing children to this determinization's legal moves:
-        // mark the legal keys, then walk the child list once.
-        uint64_t legal_bits[N_KEYS / 64] = {};
-        uint8_t  idx_of_key[N_KEYS];
+        // Match existing children to this determinization's legal moves
+        // (legal keys marked in legal_bits), walking the child list once.
         int32_t  child[MAX_SMOVES];
         double   child_n[MAX_SMOVES];
         double   child_q[MAX_SMOVES];       // mover's perspective
-        for (int i = 0; i < L.n; ++i) {
-            const uint16_t k = L.key[i];
-            legal_bits[k >> 6] |= uint64_t(1) << (k & 63);
-            idx_of_key[k] = uint8_t(i);
-            child[i] = 0;
-        }
+        for (int i = 0; i < L.n; ++i) child[i] = 0;
 
         const int32_t head = node.first_child.load(std::memory_order_acquire);
         const double  sign = (player == 0) ? 1.0 : -1.0;
@@ -778,16 +863,6 @@ int iteration(Node* nodes, int32_t capacity, std::atomic<int32_t>& used,
             // In-flight descents count as losses for the mover.
             child_q[i] = (sign * val - double(vl)) / std::max(1.0, n);
             sum_visits += n;
-        }
-
-        // Softmax prior over the legal moves' scores.
-        int32_t max_s = L.score[0];
-        for (int i = 1; i < L.n; ++i) max_s = std::max(max_s, L.score[i]);
-        double prior[MAX_SMOVES];
-        double sum_exp = 0.0;
-        for (int i = 0; i < L.n; ++i) {
-            prior[i] = std::exp(double(L.score[i] - max_s) * (1.0 / FP));
-            sum_exp += prior[i];
         }
 
         // First-play urgency: an unvisited move is worth the node's own
@@ -1115,6 +1190,11 @@ Move MCTSEngine::suggest_move(const GameState& s_in) {
         return stats_.best_move;
     }
 
+    // The root's moves and prior, shared by every iteration (our own moves
+    // don't depend on how the opponent's hand is dealt).
+    const auto root_nm = std::make_unique<NodeMoves>();
+    prepare_node_moves(root, P, *root_nm);
+
     stats_.reused_visits = prepare_tree(budget);
     Tree& tree = *tree_;
     Node* nodes = tree.nodes.get();
@@ -1126,7 +1206,7 @@ Move MCTSEngine::suggest_move(const GameState& s_in) {
         int deepest = 0, mine = 0;
         while (!out_of_time.load(std::memory_order_relaxed)
                && claimed.fetch_add(1, std::memory_order_relaxed) < budget) {
-            const int d = iteration(nodes, tree.capacity, tree.used, root, rng, P);
+            const int d = iteration(nodes, tree.capacity, tree.used, root, rng, P, *root_nm);
             if (d > deepest) deepest = d;
             if ((++mine & 63) == 0 && timed) {
                 const double ms = cpu_clock

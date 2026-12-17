@@ -228,4 +228,8 @@ private:
 // eval.hpp. Returns the number of mismatches (0 = all consistent).
 int search_selfcheck(int n_games, uint64_t seed);
 
+// CPU time the calling thread has used so far, in milliseconds (used for
+// time_cpu budgets; exposed for benchmarks).
+double thread_cpu_ms();
+
 } // namespace seq
