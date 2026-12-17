@@ -33,3 +33,8 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.swp
+
+# Council review files (kept local)
+COUNCIL_FINAL_PLAN.md
+*_round[0-9]*.md
+council-*/

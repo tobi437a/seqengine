@@ -12,9 +12,44 @@
 #include <random>
 #include <thread>
 
+#ifdef _WIN32
+#  include <intrin.h>
+// The two Win32 calls thread_cpu_ms needs, declared by hand: <windows.h>
+// would bring macros (MAX_PATH, min, max, ...) that collide with ours.
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread();
+extern "C" __declspec(dllimport) int   __stdcall QueryThreadCycleTime(void*, unsigned long long*);
+#else
+#  include <time.h>
+#endif
+
 namespace seq {
 
 namespace {
+
+// CPU time the calling thread has used, in milliseconds. Windows'
+// GetThreadTimes only moves in 15.6 ms ticks, too coarse for short
+// searches, so there we read the thread's cycle counter (TSC ticks while
+// it runs) and convert with a TSC rate measured once per process.
+double thread_cpu_ms() {
+#ifdef _WIN32
+    static const double ticks_per_ms = [] {
+        using clk = std::chrono::steady_clock;
+        const auto t0 = clk::now();
+        const unsigned long long c0 = __rdtsc();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        const unsigned long long c1 = __rdtsc();
+        const double ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        return double(c1 - c0) / ms;
+    }();
+    unsigned long long cycles = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cycles);
+    return double(cycles) / ticks_per_ms;
+#else
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return double(ts.tv_sec) * 1e3 + double(ts.tv_nsec) * 1e-6;
+#endif
+}
 
 // ---------------------------------------------------------------------------
 // Window-state tables
@@ -228,9 +263,9 @@ struct Params {
           tb(c),
           eps_threshold(uint64_t(std::max(0.0, std::min(1.0, c.rollout_epsilon))
                                  * double(uint64_t(1) << 53))),
-          max_plies(c.rollout_cutoff > 0
-                        ? std::min(c.rollout_cutoff, c.max_rollout_steps)
-                        : c.max_rollout_steps),
+          max_plies(c.rollout_cutoff > 0 ? std::min(c.rollout_cutoff, c.max_rollout_steps)
+                  : c.rollout_cutoff < 0 ? 0          // static score at the leaf
+                                         : c.max_rollout_steps),
           use_vl(multi_threaded) {}
 };
 
@@ -624,7 +659,7 @@ double rollout(SState& s, Xoshiro256pp& rng, const Params& P) {
         }
         apply_move(s, P, L.move[pick], rng);
     }
-    if (!s.g.done && cfg.rollout_cutoff > 0 && plies >= P.max_plies) {
+    if (!s.g.done && cfg.rollout_cutoff != 0 && plies >= P.max_plies) {
         return static_value_p0(s, P);
     }
     const double terminal = terminal_value_p0(s.g);
@@ -1032,7 +1067,7 @@ int MCTSEngine::prepare_tree(int budget) {
 
 Move MCTSEngine::suggest_move(const GameState& s_in) {
     SEQ_PROFILE_SCOPE("MCTS::suggest_move");
-    using clk = std::chrono::high_resolution_clock;
+    using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
 
     stats_ = {};
@@ -1045,8 +1080,21 @@ Move MCTSEngine::suggest_move(const GameState& s_in) {
         const unsigned hc = std::thread::hardware_concurrency();
         n_threads = hc == 0 ? 1 : int(hc);
     }
-    const int budget = std::max(1, cfg_.iterations);
-    n_threads = std::max(1, std::min({n_threads, 64, budget / 64 + 1}));
+    n_threads = std::max(1, std::min(n_threads, 64));
+
+    // Iteration cap. A timed search with no cap of its own gets a generous
+    // one (1000 iterations per thread per ms, several times the measured
+    // rate) so the node arena — one node per iteration at most — can be
+    // sized up front and never runs out.
+    const bool timed = cfg_.time_ms > 0.0;
+    int budget = cfg_.iterations;
+    if (budget <= 0) {
+        budget = timed ? int(std::min(20e6, std::ceil(cfg_.time_ms * 1000.0 * n_threads))) : 1;
+    }
+    budget = std::max(1, budget);
+    n_threads = std::max(1, std::min(n_threads, budget / 64 + 1));
+    const bool cpu_clock = timed && cfg_.time_cpu && n_threads == 1;
+    const double cpu0 = cpu_clock ? thread_cpu_ms() : 0.0;
 
     const Params P(cfg_, n_threads > 1);
 
@@ -1071,29 +1119,39 @@ Move MCTSEngine::suggest_move(const GameState& s_in) {
     Tree& tree = *tree_;
     Node* nodes = tree.nodes.get();
 
-    std::atomic<int> claimed{0};
-    auto work = [&](uint64_t seed, int* max_depth) {
+    std::atomic<int>  claimed{0};
+    std::atomic<bool> out_of_time{false};
+    auto work = [&](uint64_t seed, int* max_depth, int* ran) {
         Xoshiro256pp rng(seed);
-        int deepest = 0;
-        while (claimed.fetch_add(1, std::memory_order_relaxed) < budget) {
+        int deepest = 0, mine = 0;
+        while (!out_of_time.load(std::memory_order_relaxed)
+               && claimed.fetch_add(1, std::memory_order_relaxed) < budget) {
             const int d = iteration(nodes, tree.capacity, tree.used, root, rng, P);
             if (d > deepest) deepest = d;
+            if ((++mine & 63) == 0 && timed) {
+                const double ms = cpu_clock
+                    ? thread_cpu_ms() - cpu0
+                    : std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+                if (ms >= cfg_.time_ms) out_of_time.store(true, std::memory_order_relaxed);
+            }
         }
         *max_depth = deepest;
+        *ran = mine;
     };
 
     std::vector<uint64_t> seeds(static_cast<size_t>(n_threads));
     for (auto& s : seeds) s = rng_();
     std::vector<int> depths(static_cast<size_t>(n_threads), 0);
+    std::vector<int> counts(static_cast<size_t>(n_threads), 0);
     if (n_threads == 1) {
-        work(seeds[0], &depths[0]);
+        work(seeds[0], &depths[0], &counts[0]);
     } else {
         std::vector<std::thread> threads;
         threads.reserve(size_t(n_threads) - 1);
         for (int t = 1; t < n_threads; ++t) {
-            threads.emplace_back(work, seeds[size_t(t)], &depths[size_t(t)]);
+            threads.emplace_back(work, seeds[size_t(t)], &depths[size_t(t)], &counts[size_t(t)]);
         }
-        work(seeds[0], &depths[0]);
+        work(seeds[0], &depths[0], &counts[0]);
         for (auto& th : threads) th.join();
     }
     // Racing threads can over-claim arena slots; clamp for the next reroot.
@@ -1124,7 +1182,8 @@ Move MCTSEngine::suggest_move(const GameState& s_in) {
         }
     }
 
-    stats_.iterations        = budget;
+    stats_.iterations        = 0;
+    for (int c : counts) stats_.iterations += c;
     stats_.max_depth         = *std::max_element(depths.begin(), depths.end());
     stats_.best_move         = root_moves.move[best_i];
     stats_.best_move_visits  = best_v;

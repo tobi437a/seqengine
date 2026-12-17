@@ -1,9 +1,9 @@
 // Sequential Probability Ratio Test for the Sequence engine.
 //
-// Pairs of games (same initial deal, swapped seats) between two MCTS
-// configurations. After each pair we update pentanomial outcome counts,
-// compute the Generalized SPRT log-likelihood ratio under a normal model
-// of pair scores, and stop when:
+// Pairs of games (same initial deal, swapped seats) between two engines.
+// After each pair we update pentanomial outcome counts, compute the
+// Generalized SPRT log-likelihood ratio under a normal model of pair
+// scores, and stop when:
 //
 //   LLR ≥ log((1-β)/α)  → accept H1 (dev gains ≥ elo1)
 //   LLR ≤ log(β/(1-α))  → accept H0 (dev gains ≤ elo0)
@@ -11,24 +11,41 @@
 // Each periodic row also reports trinomial LOS over the underlying
 // single games and an Elo point estimate + 95% normal-approx CI.
 //
-// In-process A/B: both configs run in the same binary. Useful for
-// tuning hyperparameters (ucb_c, rollout_epsilon, iterations, ...).
-// For testing code changes between revisions, build a separate binary
-// at each revision and drive them externally — that's out of scope here.
+// Two builds of this file:
+//
+//   build/sprt      base and dev are two configs of the current engine.
+//   build/sprt_ref  base is the engine as it was at a git ref (`make
+//                   sprt-ref REF=<ref>`, see tools/sprt_ref_prep.py), dev
+//                   is the current one — for testing code changes.
+//
+// Equal-time games: --base-ms / --dev-ms give each side a per-move budget
+// of its own thread's CPU time instead of an iteration count. Each game
+// alternates base and dev moves, so a background load on the machine hits
+// both sides alike; the closing summary reports each side's iterations
+// per move, which is also an interleaved speed comparison.
 //
 // Usage:
 //   ./build/sprt --tc stc --dev-eps 0.25         # default elo0=0, elo1=5
 //   ./build/sprt --tc ltc --base-ucb-c 2.0 --dev-ucb-c 2.5
-//   ./build/sprt --base-iters 800 --dev-iters 800 --elo0 0 --elo1 5
+//   ./build/sprt --base-ms 20 --dev-ms 20 --dev-learned-policy 0
+//   ./build/sprt_ref --base-ms 20 --dev-ms 20
+//
+// Every engine setting not given on the command line keeps that engine's
+// own default (for sprt_ref: the default at the ref).
 //
 // Pairing: each pair shares one state_seed, dev sits 0 in game 1 and
-// seat 1 in game 2. Halves the games needed for a given Elo resolution because most of
-// the deal-luck variance cancels across the pair.
+// seat 1 in game 2. Halves the games needed for a given Elo resolution
+// because most of the deal-luck variance cancels across the pair.
 
 #include "../src/state.hpp"
 #include "../src/search.hpp"
 #include "../src/eval.hpp"
 #include "../src/rng.hpp"
+
+#ifdef SEQ_REF
+#include <ref_src/state.hpp>
+#include <ref_src/search.hpp>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +56,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -47,29 +65,15 @@ using namespace seq;
 
 // --- args ------------------------------------------------------------------
 
+// One side's settings; unset fields keep the engine's default.
+struct Side {
+    std::optional<int>    iters, reuse, cutoff, learned_policy, learned_value,
+                          dead_windows, random_ply_jacks;
+    std::optional<double> ms, ucb_c, eps, fpu, cscale, cbonus, j2, j1, seq_bonus;
+};
+
 struct Args {
-    int      base_iters    = 800;
-    int      dev_iters     = 800;
-    double   base_ucb_c    = 2.0;
-    double   dev_ucb_c     = 2.0;
-    double   base_eps      = 0.30;
-    double   dev_eps       = 0.30;
-    double   base_fpu      = 0.10;
-    double   dev_fpu       = 0.10;
-    // Default A/B: tree reuse off (base) vs on (dev).
-    int      base_reuse    = 0;
-    int      dev_reuse     = 1;
-    // Truncated rollouts (0 = play to terminal) and their static eval.
-    int      base_cutoff   = 12;
-    int      dev_cutoff    = 12;
-    double   base_cscale   = 0.2;
-    double   dev_cscale    = 0.2;
-    double   base_cbonus   = 4.0;
-    double   dev_cbonus    = 4.0;
-    double   base_j2       = 3.0;
-    double   dev_j2        = 3.0;
-    double   base_j1       = 1.5;
-    double   dev_j1        = 1.5;
+    Side     base, dev;
     double   elo0          = 0.0;
     double   elo1          = 5.0;
     double   alpha         = 0.05;
@@ -78,102 +82,247 @@ struct Args {
     int      workers       = 16;
     uint64_t seed          = 0xC0FFEEBEEFULL;
     int      report_every  = 16;
+    int      identical     = 0;     // > 0: same-seed move-match check
 };
 
 [[noreturn]] static void usage_and_exit(int code) {
     std::printf(
-        "Usage: sprt [options]\n"
-        "  --tc stc|ltc                   shortcut: STC=800 iters, LTC=8000 iters (both sides)\n"
-        "  --base-iters N --dev-iters N   per-side iteration budgets\n"
-        "  --base-ucb-c X --dev-ucb-c X   PUCT exploration constant\n"
-        "  --base-eps X   --dev-eps X     epsilon for epsilon-greedy rollouts\n"
-        "  --base-fpu X   --dev-fpu X     first-play-urgency reduction (default 0.10)\n"
-        "  --base-reuse 0|1 --dev-reuse 0|1 tree reuse across moves (default base=0 dev=1)\n"
-        "  --base-cutoff N --dev-cutoff N   rollout truncation in plies (default 12; 0 = full rollouts)\n"
-        "  --base-cscale X --dev-cscale X   tanh scale of the cutoff eval (default 0.2)\n"
-        "  --base-cbonus X --dev-cbonus X   per-sequence bonus in the cutoff eval (default 4.0)\n"
-        "  --base-j2 X --dev-j2 X         two-eyed jack hand value (default 3.0; 0 = off)\n"
-        "  --base-j1 X --dev-j1 X         one-eyed jack hand value (default 1.5; 0 = off)\n"
-        "  --elo0 X --elo1 Y              SPRT bounds in Elo (default 0 / 5)\n"
-        "  --alpha X --beta X             type-I / type-II error rates (default 0.05 / 0.05)\n"
-        "  --max-pairs N                  hard cap on game pairs (default 20000)\n"
-        "  --workers N                    parallel game-pair workers (default 16)\n"
-        "  --seed S                       master RNG seed (default 0xC0FFEEBEEF)\n"
-        "  --report-every N               print a status row every N pairs (default 16)\n"
-        "  -h, --help                     this message\n"
+        "Usage: sprt [options]       (every --base-X has a matching --dev-X)\n"
+        "  --tc stc|ltc                       shortcut: STC=800 iters, LTC=8000 iters (both sides)\n"
+        "  --base-iters N                     iteration budget (with --base-ms: a cap; default none)\n"
+        "  --base-ms X                        per-move budget in ms of the search thread's CPU time\n"
+        "  --base-ucb-c X                     PUCT exploration constant\n"
+        "  --base-eps X                       epsilon for epsilon-greedy rollouts\n"
+        "  --base-fpu X                       first-play-urgency reduction\n"
+        "  --base-reuse 0|1                   tree reuse across moves (default 1 on both sides)\n"
+        "  --base-cutoff N                    rollout plies before the static score (0 = full, <0 = none)\n"
+        "  --base-cscale X --base-cbonus X    hand-set static score: tanh scale, sequence bonus\n"
+        "  --base-j2 X --base-j1 X            hand-set two-/one-eyed jack values\n"
+        "  --base-seq-bonus X                 hand-set move score bonus for completing a five\n"
+        "  --base-learned-policy 0|1          learned move scores\n"
+        "  --base-learned-value 0|1           learned static value\n"
+        "  --base-dead-windows 0|1            score dead windows as zero\n"
+        "  --base-random-ply-jacks 0|1        let random rollout plies spend jacks\n"
+        "  --elo0 X --elo1 Y                  SPRT bounds in Elo (default 0 / 5)\n"
+        "  --alpha X --beta X                 type-I / type-II error rates (default 0.05 / 0.05)\n"
+        "  --max-pairs N                      hard cap on game pairs (default 20000)\n"
+        "  --workers N                        parallel game-pair workers (default 16)\n"
+        "  --seed S                           master RNG seed (default 0xC0FFEEBEEF)\n"
+        "  --report-every N                   print a status row every N pairs (default 16)\n"
+        "  --identical N                      instead of a match: play N games where base and dev\n"
+        "                                     get the same seeds, and count positions where their\n"
+        "                                     moves differ (0 = behaviour-preserving change)\n"
+        "  -h, --help                         this message\n"
     );
     std::exit(code);
 }
 
 static Args parse_args(int argc, char** argv) {
     Args a;
-    auto need = [&](int& i, const char* flag) -> const char* {
+    auto need = [&](int& i, const std::string& flag) -> const char* {
         if (i + 1 >= argc) {
-            std::fprintf(stderr, "%s: missing value\n", flag);
+            std::fprintf(stderr, "%s: missing value\n", flag.c_str());
             usage_and_exit(2);
         }
         return argv[++i];
     };
     for (int i = 1; i < argc; ++i) {
-        std::string f = argv[i];
-        if      (f == "-h" || f == "--help")    usage_and_exit(0);
-        else if (f == "--tc") {
-            std::string v = need(i, "--tc");
-            if      (v == "stc") { a.base_iters = a.dev_iters = 800;  }
-            else if (v == "ltc") { a.base_iters = a.dev_iters = 8000; }
+        const std::string f = argv[i];
+        if (f == "-h" || f == "--help") usage_and_exit(0);
+        if (f == "--tc") {
+            const std::string v = need(i, f);
+            if      (v == "stc") { a.base.iters = a.dev.iters = 800;  }
+            else if (v == "ltc") { a.base.iters = a.dev.iters = 8000; }
             else { std::fprintf(stderr, "--tc expects stc or ltc\n"); usage_and_exit(2); }
+            continue;
         }
-        else if (f == "--base-iters")   a.base_iters   = std::atoi(need(i, f.c_str()));
-        else if (f == "--dev-iters")    a.dev_iters    = std::atoi(need(i, f.c_str()));
-        else if (f == "--base-ucb-c")   a.base_ucb_c   = std::atof(need(i, f.c_str()));
-        else if (f == "--dev-ucb-c")    a.dev_ucb_c    = std::atof(need(i, f.c_str()));
-        else if (f == "--base-eps")     a.base_eps     = std::atof(need(i, f.c_str()));
-        else if (f == "--dev-eps")      a.dev_eps      = std::atof(need(i, f.c_str()));
-        else if (f == "--base-fpu")     a.base_fpu     = std::atof(need(i, f.c_str()));
-        else if (f == "--dev-fpu")      a.dev_fpu      = std::atof(need(i, f.c_str()));
-        else if (f == "--base-reuse")   a.base_reuse   = std::atoi(need(i, f.c_str()));
-        else if (f == "--dev-reuse")    a.dev_reuse    = std::atoi(need(i, f.c_str()));
-        else if (f == "--base-cutoff")  a.base_cutoff  = std::atoi(need(i, f.c_str()));
-        else if (f == "--dev-cutoff")   a.dev_cutoff   = std::atoi(need(i, f.c_str()));
-        else if (f == "--base-cscale")  a.base_cscale  = std::atof(need(i, f.c_str()));
-        else if (f == "--dev-cscale")   a.dev_cscale   = std::atof(need(i, f.c_str()));
-        else if (f == "--base-cbonus")  a.base_cbonus  = std::atof(need(i, f.c_str()));
-        else if (f == "--dev-cbonus")   a.dev_cbonus   = std::atof(need(i, f.c_str()));
-        else if (f == "--base-j2")      a.base_j2      = std::atof(need(i, f.c_str()));
-        else if (f == "--dev-j2")       a.dev_j2       = std::atof(need(i, f.c_str()));
-        else if (f == "--base-j1")      a.base_j1      = std::atof(need(i, f.c_str()));
-        else if (f == "--dev-j1")       a.dev_j1       = std::atof(need(i, f.c_str()));
-        else if (f == "--elo0")         a.elo0         = std::atof(need(i, f.c_str()));
-        else if (f == "--elo1")         a.elo1         = std::atof(need(i, f.c_str()));
-        else if (f == "--alpha")        a.alpha        = std::atof(need(i, f.c_str()));
-        else if (f == "--beta")         a.beta         = std::atof(need(i, f.c_str()));
-        else if (f == "--max-pairs")    a.max_pairs    = std::atoi(need(i, f.c_str()));
-        else if (f == "--workers")      a.workers      = std::atoi(need(i, f.c_str()));
-        else if (f == "--seed")         a.seed         = std::strtoull(need(i, f.c_str()), nullptr, 0);
-        else if (f == "--report-every") a.report_every = std::atoi(need(i, f.c_str()));
-        else { std::fprintf(stderr, "unknown flag: %s\n", argv[i]); usage_and_exit(2); }
+        Side* side = f.rfind("--base-", 0) == 0 ? &a.base
+                   : f.rfind("--dev-", 0) == 0  ? &a.dev : nullptr;
+        if (side) {
+            const std::string k = f.substr(side == &a.base ? 7 : 6);
+            const char* v = need(i, f);
+            if      (k == "iters")            side->iters            = std::atoi(v);
+            else if (k == "ms")               side->ms               = std::atof(v);
+            else if (k == "ucb-c")            side->ucb_c            = std::atof(v);
+            else if (k == "eps")              side->eps              = std::atof(v);
+            else if (k == "fpu")              side->fpu              = std::atof(v);
+            else if (k == "reuse")            side->reuse            = std::atoi(v);
+            else if (k == "cutoff")           side->cutoff           = std::atoi(v);
+            else if (k == "cscale")           side->cscale           = std::atof(v);
+            else if (k == "cbonus")           side->cbonus           = std::atof(v);
+            else if (k == "j2")               side->j2               = std::atof(v);
+            else if (k == "j1")               side->j1               = std::atof(v);
+            else if (k == "seq-bonus")        side->seq_bonus        = std::atof(v);
+            else if (k == "learned-policy")   side->learned_policy   = std::atoi(v);
+            else if (k == "learned-value")    side->learned_value    = std::atoi(v);
+            else if (k == "dead-windows")     side->dead_windows     = std::atoi(v);
+            else if (k == "random-ply-jacks") side->random_ply_jacks = std::atoi(v);
+            else { std::fprintf(stderr, "unknown flag: %s\n", f.c_str()); usage_and_exit(2); }
+            continue;
+        }
+        if      (f == "--elo0")         a.elo0         = std::atof(need(i, f));
+        else if (f == "--elo1")         a.elo1         = std::atof(need(i, f));
+        else if (f == "--alpha")        a.alpha        = std::atof(need(i, f));
+        else if (f == "--beta")         a.beta         = std::atof(need(i, f));
+        else if (f == "--max-pairs")    a.max_pairs    = std::atoi(need(i, f));
+        else if (f == "--workers")      a.workers      = std::atoi(need(i, f));
+        else if (f == "--seed")         a.seed         = std::strtoull(need(i, f), nullptr, 0);
+        else if (f == "--report-every") a.report_every = std::atoi(need(i, f));
+        else if (f == "--identical")    a.identical    = std::atoi(need(i, f));
+        else { std::fprintf(stderr, "unknown flag: %s\n", f.c_str()); usage_and_exit(2); }
     }
     return a;
 }
 
+// --- engines ---------------------------------------------------------------
+
+[[noreturn]] static void unsupported(const char* who, const char* what) {
+    std::fprintf(stderr, "%s engine has no '%s' setting\n", who, what);
+    std::exit(2);
+}
+
+// Apply a side's settings to either engine's MCTSConfig. A setting the
+// engine doesn't have (an older ref) is an error, not silently dropped.
+template <class Cfg>
+static Cfg make_config(const Side& s, const char* who) {
+    Cfg c{};
+    c.n_threads  = 1;                   // game-level parallelism only
+    c.tree_reuse = s.reuse.value_or(1) != 0;
+    if (s.iters) c.iterations = *s.iters;
+    if (s.ms) {
+        if constexpr (requires { c.time_ms; c.time_cpu; }) {
+            c.time_ms    = *s.ms;
+            c.time_cpu   = true;
+            c.iterations = s.iters.value_or(0);     // no cap unless given
+        } else {
+            unsupported(who, "ms");
+        }
+    }
+#define SEQ_SET(field, member)                                               \
+    if (s.field) {                                                           \
+        if constexpr (requires { c.member; }) c.member = decltype(c.member)(*s.field); \
+        else unsupported(who, #field);                                       \
+    }
+    SEQ_SET(ucb_c,            ucb_c)
+    SEQ_SET(eps,              rollout_epsilon)
+    SEQ_SET(fpu,              fpu_reduction)
+    SEQ_SET(cutoff,           rollout_cutoff)
+    SEQ_SET(cscale,           cutoff_scale)
+    SEQ_SET(cbonus,           cutoff_seq_bonus)
+    SEQ_SET(j2,               jack2_value)
+    SEQ_SET(j1,               jack1_value)
+    SEQ_SET(seq_bonus,        shaping_seq_bonus)
+    SEQ_SET(learned_policy,   learned_policy)
+    SEQ_SET(learned_value,    learned_value)
+    SEQ_SET(dead_windows,     dead_windows)
+    SEQ_SET(random_ply_jacks, random_ply_jacks)
+#undef SEQ_SET
+    return c;
+}
+
+template <class Cfg>
+static void describe(const char* who, const Cfg& c) {
+    std::printf("  %-4s", who);
+    if constexpr (requires { c.time_ms; }) {
+        if (c.time_ms > 0) std::printf(" ms=%g%s", c.time_ms, c.iterations > 0 ? "" : " (no iter cap)");
+    }
+    if (c.iterations > 0) std::printf(" iters=%d", c.iterations);
+    std::printf(" ucb_c=%.2f eps=%.2f fpu=%.2f reuse=%d cutoff=%d",
+                c.ucb_c, c.rollout_epsilon, c.fpu_reduction, int(c.tree_reuse), c.rollout_cutoff);
+    if constexpr (requires { c.learned_policy; c.learned_value; }) {
+        std::printf(" learned=%d/%d", int(c.learned_policy), int(c.learned_value));
+    }
+    if constexpr (requires { c.dead_windows; c.random_ply_jacks; }) {
+        std::printf(" dead_windows=%d random_ply_jacks=%d",
+                    int(c.dead_windows), int(c.random_ply_jacks));
+    }
+    std::printf("\n");
+}
+
+// The current engine.
+struct CurEngine {
+    using Config = MCTSConfig;
+    MCTSEngine e;
+    explicit CurEngine(const Config& c) : e(c) {}
+    Move suggest(const GameState& s)            { return e.suggest_move(s); }
+    void advance(const GameState& s, Move m)    { e.advance(s, m); }
+    int  last_iterations() const                { return e.last_stats().iterations; }
+};
+
+#ifdef SEQ_REF
+// The engine at the ref, driven from the current GameState. Field-by-field
+// copy: if the ref's GameState differs, this fails to compile rather than
+// passing garbage.
+struct RefEngine {
+    using Config = seqref::MCTSConfig;
+    seqref::MCTSEngine e;
+    explicit RefEngine(const Config& c) : e(c) {}
+
+    static seqref::GameState convert(const GameState& s) {
+        seqref::GameState r;
+        for (int p = 0; p < 2; ++p) {
+            r.chips[p].lo  = s.chips[p].lo;  r.chips[p].hi  = s.chips[p].hi;
+            r.locked[p].lo = s.locked[p].lo; r.locked[p].hi = s.locked[p].hi;
+            for (int i = 0; i < HAND_SIZE; ++i) r.hands[p][i] = s.hands[p][i];
+            r.sequences[p]      = s.sequences[p];
+            r.dead_card_used[p] = s.dead_card_used[p];
+        }
+        r.deck.count = s.deck.count;
+        std::memcpy(r.deck.data, s.deck.data, sizeof(s.deck.data));
+        r.discard.count = s.discard.count;
+        std::memcpy(r.discard.data, s.discard.data, sizeof(s.discard.data));
+        r.current_player = s.current_player;
+        r.done           = s.done;
+        r.winner         = s.winner;
+        return r;
+    }
+    Move suggest(const GameState& s) {
+        const seqref::Move m = e.suggest_move(convert(s));
+        return Move{m.card_idx, m.cell};
+    }
+    void advance(const GameState& s, Move m) {
+        e.advance(convert(s), seqref::Move{m.card_idx, m.cell});
+    }
+    int last_iterations() const { return e.last_stats().iterations; }
+};
+using BaseEngine = RefEngine;
+#else
+using BaseEngine = CurEngine;
+#endif
+using DevEngine = CurEngine;
+
 // --- one game --------------------------------------------------------------
 
-// Returns +1 if dev won, -1 if base won, 0 for draw / unresolved.
-static int play_one_game(const MCTSConfig& base_cfg, const MCTSConfig& dev_cfg,
-                         int dev_seat, uint64_t state_seed,
-                         uint64_t base_mcts_seed, uint64_t dev_mcts_seed)
-{
-    MCTSConfig bc = base_cfg; bc.seed = base_mcts_seed;
-    MCTSConfig dc = dev_cfg;  dc.seed = dev_mcts_seed;
-    MCTSEngine base_eng(bc), dev_eng(dc);
+struct GameResult {
+    int       r = 0;                    // +1 dev won, -1 base won, 0 unresolved
+    long long iters[2] = {0, 0};        // [base, dev] iterations searched
+    long long moves[2] = {0, 0};        // [base, dev] moves that searched
+};
 
+static GameResult play_one_game(const BaseEngine::Config& base_cfg,
+                                const DevEngine::Config& dev_cfg,
+                                int dev_seat, uint64_t state_seed,
+                                uint64_t base_mcts_seed, uint64_t dev_mcts_seed)
+{
+    BaseEngine::Config bc = base_cfg; bc.seed = base_mcts_seed;
+    DevEngine::Config  dc = dev_cfg;  dc.seed = dev_mcts_seed;
+    BaseEngine base_eng(bc);
+    DevEngine  dev_eng(dc);
+
+    GameResult res;
     GameState s; s.reset(state_seed);
     const int MAX_PLIES = 1200;
     int plies = 0;
     while (!s.done && plies < MAX_PLIES) {
-        Move m = (s.current_player == dev_seat)
-                    ? dev_eng.suggest_move(s)
-                    : base_eng.suggest_move(s);
+        const bool dev_moves = s.current_player == dev_seat;
+        Move m;
+        int  it;
+        if (dev_moves) { m = dev_eng.suggest(s);  it = dev_eng.last_iterations(); }
+        else           { m = base_eng.suggest(s); it = base_eng.last_iterations(); }
+        if (it > 0) {
+            res.iters[dev_moves] += it;
+            res.moves[dev_moves] += 1;
+        }
         // Report every played move to both engines so tree reuse can
         // re-root at the next search (no-op when tree_reuse is off).
         base_eng.advance(s, m);
@@ -181,9 +330,33 @@ static int play_one_game(const MCTSConfig& base_cfg, const MCTSConfig& dev_cfg,
         if (!s.make_move(m)) break;
         ++plies;
     }
-    if (s.winner == -1)        return 0;
-    if (s.winner == dev_seat)  return +1;
-    return -1;
+    res.r = s.winner == -1 ? 0 : s.winner == dev_seat ? +1 : -1;
+    return res;
+}
+
+// Same seeds on both sides; at every position both engines search, the
+// game continues with dev's move. Returns the number of positions where
+// base chose differently. Only meaningful for iteration budgets.
+static int identical_game(const BaseEngine::Config& base_cfg,
+                          const DevEngine::Config& dev_cfg,
+                          uint64_t state_seed, uint64_t mcts_seed, int* positions)
+{
+    BaseEngine::Config bc = base_cfg; bc.seed = mcts_seed;
+    DevEngine::Config  dc = dev_cfg;  dc.seed = mcts_seed;
+    BaseEngine base_eng(bc);
+    DevEngine  dev_eng(dc);
+    GameState s; s.reset(state_seed);
+    int diff = 0;
+    for (int ply = 0; !s.done && ply < 1200; ++ply) {
+        const Move mb = base_eng.suggest(s);
+        const Move md = dev_eng.suggest(s);
+        ++*positions;
+        if (!(mb == md)) ++diff;
+        base_eng.advance(s, md);
+        dev_eng.advance(s, md);
+        if (!s.make_move(md)) break;
+    }
+    return diff;
 }
 
 // --- SPRT math -------------------------------------------------------------
@@ -206,6 +379,7 @@ struct SprtState {
     // LL, LD/DL, DD/WL/LW, WD/DW, WW.
     long long penta[5] = {0,0,0,0,0};
     long long wins = 0, losses = 0, draws = 0;   // underlying single-game tally
+    long long iters[2] = {0, 0}, moves[2] = {0, 0};
 };
 
 struct SprtReport {
@@ -278,16 +452,15 @@ static SprtReport compute(const SprtState& st, double elo0, double elo1,
 
 // --- output ----------------------------------------------------------------
 
-static void print_header(const Args& a) {
-    std::printf("SPRT: base [iters=%d ucb_c=%.2f eps=%.2f fpu=%.2f reuse=%d]"
-                "  vs  dev [iters=%d ucb_c=%.2f eps=%.2f fpu=%.2f reuse=%d]\n",
-                a.base_iters, a.base_ucb_c, a.base_eps, a.base_fpu, a.base_reuse,
-                a.dev_iters,  a.dev_ucb_c,  a.dev_eps,  a.dev_fpu,  a.dev_reuse);
-    std::printf("      base [cutoff=%d cscale=%.2f cbonus=%.2f]  vs  dev [cutoff=%d cscale=%.2f cbonus=%.2f]\n",
-                a.base_cutoff, a.base_cscale, a.base_cbonus,
-                a.dev_cutoff,  a.dev_cscale,  a.dev_cbonus);
-    std::printf("      base [j2=%.2f j1=%.2f]  vs  dev [j2=%.2f j1=%.2f]\n",
-                a.base_j2, a.base_j1, a.dev_j2, a.dev_j1);
+static void print_header(const Args& a, const BaseEngine::Config& bc,
+                         const DevEngine::Config& dc) {
+#ifdef SEQ_REF
+    std::printf("SPRT: base = engine at " SEQ_REF_NAME ", dev = current engine\n");
+#else
+    std::printf("SPRT: base and dev = current engine\n");
+#endif
+    describe("base", bc);
+    describe("dev", dc);
     std::printf("H0: elo <= %.1f   H1: elo >= %.1f   alpha=%.3f beta=%.3f\n",
                 a.elo0, a.elo1, a.alpha, a.beta);
     std::printf("Bounds: LLR in [%.3f, %.3f]   max_pairs=%d   workers=%d\n\n",
@@ -314,32 +487,22 @@ static void print_row(const SprtState& st, const SprtReport& r) {
 int main(int argc, char** argv) {
     Args a = parse_args(argc, argv);
 
-    MCTSConfig base_cfg, dev_cfg;
-    base_cfg.iterations       = a.base_iters;
-    base_cfg.ucb_c            = a.base_ucb_c;
-    base_cfg.rollout_epsilon  = a.base_eps;
-    base_cfg.fpu_reduction    = a.base_fpu;
-    base_cfg.tree_reuse       = a.base_reuse != 0;
-    base_cfg.rollout_cutoff   = a.base_cutoff;
-    base_cfg.cutoff_scale     = a.base_cscale;
-    base_cfg.cutoff_seq_bonus = a.base_cbonus;
-    base_cfg.jack2_value      = a.base_j2;
-    base_cfg.jack1_value      = a.base_j1;
-    base_cfg.n_threads        = 1;  // game-level parallelism only
+    const auto base_cfg = make_config<BaseEngine::Config>(a.base, "base");
+    const auto dev_cfg  = make_config<DevEngine::Config>(a.dev, "dev");
 
-    dev_cfg.iterations        = a.dev_iters;
-    dev_cfg.ucb_c             = a.dev_ucb_c;
-    dev_cfg.rollout_epsilon   = a.dev_eps;
-    dev_cfg.fpu_reduction     = a.dev_fpu;
-    dev_cfg.tree_reuse        = a.dev_reuse != 0;
-    dev_cfg.rollout_cutoff    = a.dev_cutoff;
-    dev_cfg.cutoff_scale      = a.dev_cscale;
-    dev_cfg.cutoff_seq_bonus  = a.dev_cbonus;
-    dev_cfg.jack2_value       = a.dev_j2;
-    dev_cfg.jack1_value       = a.dev_j1;
-    dev_cfg.n_threads         = 1;
+    print_header(a, base_cfg, dev_cfg);
 
-    print_header(a);
+    if (a.identical > 0) {
+        Xoshiro256pp rng(a.seed);
+        int diff = 0, positions = 0;
+        for (int g = 0; g < a.identical; ++g) {
+            const uint64_t deal = rng(), mseed = rng();
+            diff += identical_game(base_cfg, dev_cfg, deal, mseed, &positions);
+        }
+        std::printf("Identical-move check: %d of %d positions differ over %d games\n",
+                    diff, positions, a.identical);
+        return diff == 0 ? 0 : 1;
+    }
 
     // Pre-derive every pair's seeds up-front so the result is reproducible
     // regardless of worker scheduling — same trick compete.cpp uses.
@@ -364,7 +527,7 @@ int main(int argc, char** argv) {
     std::atomic<bool>   stop_flag{false};
     long long           last_reported_at = 0;  // protected by st_mu
 
-    auto t0 = std::chrono::high_resolution_clock::now();
+    auto t0 = std::chrono::steady_clock::now();
 
     auto worker = [&]() {
         for (;;) {
@@ -373,20 +536,24 @@ int main(int argc, char** argv) {
             if (p >= a.max_pairs) return;
             const auto& s = seeds[p];
 
-            int r1 = play_one_game(base_cfg, dev_cfg, /*dev_seat=*/0,
-                                   s.state_seed, s.g1_base, s.g1_dev);
-            int r2 = play_one_game(base_cfg, dev_cfg, /*dev_seat=*/1,
-                                   s.state_seed, s.g2_base, s.g2_dev);
+            const GameResult g1 = play_one_game(base_cfg, dev_cfg, /*dev_seat=*/0,
+                                                s.state_seed, s.g1_base, s.g1_dev);
+            const GameResult g2 = play_one_game(base_cfg, dev_cfg, /*dev_seat=*/1,
+                                                s.state_seed, s.g2_base, s.g2_dev);
 
             // r ∈ {-1,0,+1} → per-game dev score (r+1)/2; pair sum in {0..2}.
-            int bucket = r1 + r2 + 2;   // 0..4 by construction
+            int bucket = g1.r + g2.r + 2;   // 0..4 by construction
 
             std::lock_guard<std::mutex> g(st_mu);
             state.penta[bucket]++;
-            for (int r : {r1, r2}) {
-                if      (r > 0) state.wins++;
-                else if (r < 0) state.losses++;
-                else            state.draws++;
+            for (const GameResult* gr : {&g1, &g2}) {
+                if      (gr->r > 0) state.wins++;
+                else if (gr->r < 0) state.losses++;
+                else                state.draws++;
+                for (int k = 0; k < 2; ++k) {
+                    state.iters[k] += gr->iters[k];
+                    state.moves[k] += gr->moves[k];
+                }
             }
 
             long long N = state.penta[0] + state.penta[1] + state.penta[2]
@@ -421,8 +588,14 @@ int main(int argc, char** argv) {
                     "LLR=%+.3f in (%.3f, %.3f). Re-run with --max-pairs higher.\n",
                     rep.pairs, rep.llr, rep.lower, rep.upper);
     }
+    const double ipm[2] = {
+        double(state.iters[0]) / double(std::max(1LL, state.moves[0])),
+        double(state.iters[1]) / double(std::max(1LL, state.moves[1])),
+    };
+    std::printf("Iterations per searched move: base %.0f, dev %.0f (dev/base %.3f)\n",
+                ipm[0], ipm[1], ipm[0] > 0 ? ipm[1] / ipm[0] : 0.0);
     double total_s = std::chrono::duration<double>(
-        std::chrono::high_resolution_clock::now() - t0).count();
+        std::chrono::steady_clock::now() - t0).count();
     std::printf("Total wall time: %.1fs (%.3fs/pair)\n",
                 total_s, total_s / double(std::max(1LL, rep.pairs)));
     return 0;

@@ -46,6 +46,9 @@ make validate    # cross-check src/eval.hpp against game_engine.py
 make bench       # throughput of eval, rollouts and the search
 make compete     # MCTS vs random and vs the one-ply heuristic
 make sprt        # SPRT A/B between two configs (make sprt SPRT_ARGS="--tc ltc")
+make sprt-ref    # SPRT of the engine at a git ref vs the working tree
+                 #   (make sprt-ref REF=HEAD SPRT_ARGS="--base-ms 20 --dev-ms 20";
+                 #    --identical N checks a change doesn't alter any move)
 make ablation    # N threads vs 1 thread at a fixed budget
 make profile     # where the time goes (make profile PROFILE_ARGS="10 2000")
 make data        # self-play training data into build/data

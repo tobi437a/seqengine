@@ -118,6 +118,8 @@ PYBIND11_MODULE(_seqengine, m) {
     py::class_<MCTSConfig>(m, "MCTSConfig")
         .def(py::init<>())
         .def_readwrite("iterations",              &MCTSConfig::iterations)
+        .def_readwrite("time_ms",                 &MCTSConfig::time_ms)
+        .def_readwrite("time_cpu",                &MCTSConfig::time_cpu)
         .def_readwrite("ucb_c",                   &MCTSConfig::ucb_c)
         .def_readwrite("rollout_epsilon",         &MCTSConfig::rollout_epsilon)
         .def_readwrite("max_rollout_steps",       &MCTSConfig::max_rollout_steps)

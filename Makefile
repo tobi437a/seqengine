@@ -117,7 +117,7 @@ PY_MODULE     := python/_seqengine$(PY_EXT_SUFFIX)
 
 # --- targets ---------------------------------------------------------------
 
-.PHONY: all test codegen validate bench compete tune ablation profile sprt data fit python pydeps clean
+.PHONY: all test codegen validate bench compete tune ablation profile sprt sprt-ref data fit python pydeps clean
 
 all: $(TEST_BIN) $(EVAL_DUMP_BIN) $(BENCH_BIN) $(COMPETE_BIN) $(TUNE_BIN) $(ABLATION_BIN) $(GEN_DATA_BIN)
 
@@ -222,6 +222,14 @@ ablation: $(ABLATION_BIN)
 
 sprt: $(SPRT_BIN)
 	./$(SPRT_BIN) $(SPRT_ARGS)
+
+# SPRT of the engine at a git ref (base) against the working tree (dev):
+#   make sprt-ref REF=HEAD~1 SPRT_ARGS="--base-ms 20 --dev-ms 20"
+# Settings not given keep each engine's own defaults.
+REF ?= HEAD
+sprt-ref: $(ENGINE_OBJS) $(ENGINE_HDRS)
+	$(PY) tools/sprt_ref.py $(REF) $(BUILD)/ref "$(CXX)" "$(CXXFLAGS)" $(ENGINE_OBJS)
+	./$(BUILD)/sprt_ref $(SPRT_ARGS)
 
 # Re-learn the search's score/value tables from self-play:
 #   make data   plays engine-vs-engine games into $(DATA_DIR)

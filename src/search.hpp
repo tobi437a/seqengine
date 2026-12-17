@@ -39,6 +39,16 @@ namespace seq {
 
 struct MCTSConfig {
     int    iterations        = 2000;
+
+    // --- Time budget ---
+    // time_ms > 0 stops the search once that much time has passed (or
+    // `iterations` have run, if that comes first; iterations <= 0 means
+    // no iteration cap). The clock is checked every 64 iterations per
+    // thread. With time_cpu and one thread the budget is the search
+    // thread's own CPU time, so a busy machine doesn't shrink it; with
+    // more threads it is always wall-clock time.
+    double time_ms           = 0.0;
+    bool   time_cpu          = false;
     double ucb_c             = 2.0;
     double rollout_epsilon   = 0.30;    // ε for ε-greedy rollout policy
     int    max_rollout_steps = 400;
@@ -55,9 +65,10 @@ struct MCTSConfig {
 
     // --- Truncated rollouts ---
     // rollout_cutoff = 0 plays every rollout to terminal. With N > 0 (default
-    // 12) a
-    // rollout that is still running after N plies stops and scores the
-    // position statically (P0 perspective):
+    // 12) a rollout that is still running after N plies stops and scores
+    // the position statically; with N < 0 there is no rollout at all and
+    // every new leaf is scored statically straight away. The static
+    // score (P0 perspective), with the hand-set tables, is
     //     tanh(cutoff_scale · (Φ0 − Φ1 + cutoff_seq_bonus · (seq0 − seq1)))
     // where Φp = total_phi(s, p). Shorter rollouts are cheaper, and the
     // static eval is lower-variance than a long ε-greedy playout.
@@ -145,7 +156,7 @@ struct MCTSConfig {
 };
 
 struct MCTSStats {
-    int    iterations         = 0;
+    int    iterations         = 0;     // iterations this search ran
     int    max_depth          = 0;
     double seconds            = 0.0;
     Move   best_move          = {};
